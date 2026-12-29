@@ -3,15 +3,32 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].*"
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  meta:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(date -u +%Y.%m.%d)" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.target }})
+    needs: meta
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,6 +51,8 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build release binary
+        env:
+          MD_OL_PAD_VERSION: ${{ needs.meta.outputs.tag }}
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke check binary
         shell: bash
@@ -42,7 +61,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ needs.meta.outputs.tag }}"
           $stage = "stage/md-ol-pad-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
@@ -53,7 +72,7 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ needs.meta.outputs.tag }}"
           STAGE="stage/md-ol-pad-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE" dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" LICENSE README.md "$STAGE/"
@@ -65,7 +84,7 @@ jobs:
 
   release:
     name: Publish GitHub Release & Scoop Manifest
-    needs: build
+    needs: [meta, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,50 +95,54 @@ jobs:
       - name: Generate SHA256SUMS and Scoop manifest
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.meta.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          VERSION="${TAG#v}"
           WIN_ZIP="md-ol-pad-${TAG}-x86_64-pc-windows-msvc.zip"
 
           (cd dist && sha256sum md-ol-pad-* > SHA256SUMS.txt)
           WIN_SHA256="$(awk -v file="$WIN_ZIP" '$2 == file { print $1 }' dist/SHA256SUMS.txt)"
           test -n "$WIN_SHA256"
 
-          cat > dist/md-ol-pad.json <<EOF
-          {
-            "version": "${VERSION}",
-            "description": "Align Markdown and MDX ordered list markers with dynamic leading zeros",
-            "homepage": "https://github.com/${REPO}",
-            "license": "MIT",
-            "architecture": {
-              "64bit": {
-                "url": "https://github.com/${REPO}/releases/download/${TAG}/${WIN_ZIP}",
-                "hash": "${WIN_SHA256}"
-              }
-            },
-            "bin": "md-ol-pad.exe",
-            "checkver": "github",
-            "autoupdate": {
-              "architecture": {
+          jq -n \
+            --arg version "${TAG}" \
+            --arg repo "${REPO}" \
+            --arg zip "${WIN_ZIP}" \
+            --arg hash "${WIN_SHA256}" \
+            '{
+              version: $version,
+              description: "Align Markdown and MDX ordered list markers with dynamic leading zeros",
+              homepage: ("https://github.com/" + $repo),
+              license: "MIT",
+              architecture: {
                 "64bit": {
-                  "url": "https://github.com/${REPO}/releases/download/v\$version/md-ol-pad-v\$version-x86_64-pc-windows-msvc.zip"
+                  url: ("https://github.com/" + $repo + "/releases/download/" + $version + "/" + $zip),
+                  hash: $hash
                 }
               },
-              "hash": {
-                "url": "\$baseurl/SHA256SUMS.txt"
+              bin: "md-ol-pad.exe",
+              checkver: {
+                github: ("https://github.com/" + $repo),
+                regex: "tag/(\\d{4}\\.\\d{2}\\.\\d{2}(?:\\.\\d+)?)"
+              },
+              autoupdate: {
+                architecture: {
+                  "64bit": {
+                    url: ("https://github.com/" + $repo + "/releases/download/$version/md-ol-pad-$version-x86_64-pc-windows-msvc.zip")
+                  }
+                },
+                hash: {
+                  url: "$baseurl/SHA256SUMS.txt"
+                }
               }
-            }
-          }
-          EOF
-          jq empty dist/md-ol-pad.json
+            }' > dist/md-ol-pad.json
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber

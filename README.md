@@ -17,7 +17,7 @@
 ```toml
 [[repos]]
 repo = "https://github.com/Cattle0Horse/md-ol-pad"
-rev = "v0.1.0"
+rev = "2026.12.29"
 hooks = [{ id = "md-ol-pad" }]
 ```
 
@@ -28,7 +28,7 @@ hooks = [{ id = "md-ol-pad" }]
 
 ### 方式 2：预编译单二进制 + `language = "system"`
 
-推送 `v*` tag 后，GitHub Release 会自动提供 `x86_64-pc-windows-msvc`（`.zip`）、`x86_64-unknown-linux-musl`（`.tar.gz`）、`SHA256SUMS.txt` 与 Scoop manifest（`md-ol-pad.json`）。
+推送 `YYYY.MM.DD` 日期 tag（同日多次发版可用 `YYYY.MM.DD.1`，例如 `2026.12.29`）后，GitHub Release 会自动提供 `x86_64-pc-windows-msvc`（`.zip`）、`x86_64-unknown-linux-musl`（`.tar.gz`）、`SHA256SUMS.txt` 与 Scoop manifest（`md-ol-pad.json`）。
 
 Windows 通过 Scoop 安装：
 

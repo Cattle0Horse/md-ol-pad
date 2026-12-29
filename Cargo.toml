@@ -1,5 +1,7 @@
 [package]
 name = "md-ol-pad"
+# Cargo requires SemVer without leading zeros; actual releases use CalVer date tags
+# (`YYYY.MM.DD[.N]`) injected via `MD_OL_PAD_VERSION` at release build time.
 version = "0.1.0"
 edition = "2024"
 description = "Align Markdown and MDX ordered list markers with dynamic leading zeros"

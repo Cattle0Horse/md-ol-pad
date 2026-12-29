@@ -16,7 +16,10 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_UNFORMATTED: u8 = 1;
 pub const EXIT_ERROR: u8 = 2;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = match option_env!("MD_OL_PAD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 const HELP_TEXT: &str = "\
 md-ol-pad - Align Markdown and MDX ordered list markers with dynamic leading zeros
