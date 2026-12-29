@@ -185,6 +185,13 @@ fn git_repo_respects_gitignore_handles_deleted_tracked_files_and_explicit_paths(
         .is_ok_and(|s| s.success());
     assert!(git_ok, "git must be available for integration test");
 
+    let cfg_ok = Command::new("git")
+        .args(["config", "core.autocrlf", "false"])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(cfg_ok);
+
     fs::create_dir_all(root.join("notes/ignored-sub")).unwrap();
     fs::write(root.join(".gitignore"), "ignored.md\nnotes/ignored-sub/\n").unwrap();
 
@@ -270,5 +277,36 @@ fn compiled_binary_smoke_check() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "01. first\n10. tenth\n"
+    );
+}
+
+#[test]
+fn readme_documents_every_cli_long_flag_from_help_output() {
+    let tmp = TempDir::new("readme-sync");
+    let (code, help, _) = run_cli(&["--help"], tmp.path(), "");
+    assert_eq!(code, EXIT_OK);
+
+    let help_flags: std::collections::BTreeSet<String> = help
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '`' | '|' | '[' | ']'))
+        .filter(|tok| tok.starts_with("--") && tok.len() > 2)
+        .map(str::to_string)
+        .collect();
+    assert!(!help_flags.is_empty());
+
+    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .expect("read README.md");
+    let cli_section = readme
+        .split("## CLI 用法")
+        .nth(1)
+        .expect("README.md must contain `## CLI 用法` section");
+    let readme_flags: std::collections::BTreeSet<String> = cli_section
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '`' | '|' | '[' | ']' | '<' | '>'))
+        .filter(|tok| tok.starts_with("--") && tok.len() > 2)
+        .map(str::to_string)
+        .collect();
+
+    assert_eq!(
+        help_flags, readme_flags,
+        "CLI flags in `src/cli.rs` HELP_TEXT and `README.md` drifted"
     );
 }

@@ -1,4 +1,6 @@
+#[doc(hidden)]
 pub mod cli;
+#[doc(hidden)]
 pub mod files;
 mod format;
 mod mask;

@@ -1,13 +1,18 @@
 #:schema https://www.schemastore.org/prek.json
 
+default_install_hook_types = ["pre-commit", "pre-push"]
 default_stages = ["pre-commit"]
 
 [[repos]]
 repo = "builtin"
 hooks = [
+  { id = "check-added-large-files", args = ["--maxkb=1024"] },
+  { id = "check-case-conflict" },
+  { id = "check-json" },
   { id = "check-merge-conflict" },
   { id = "check-toml" },
   { id = "check-yaml" },
+  { id = "detect-private-key" },
   { id = "end-of-file-fixer" },
   { id = "trailing-whitespace" },
 ]
@@ -37,7 +42,6 @@ name = "Lint TOML files and schemas"
 entry = "mise exec -- tombi lint --error-on-warnings"
 language = "system"
 files = "\\.toml$"
-exclude = "^mise\\.lock$"
 
 [[repos.hooks]]
 id = "tombi-format-check"
@@ -45,7 +49,14 @@ name = "Check TOML formatting"
 entry = "mise exec -- tombi format --check"
 language = "system"
 files = "\\.toml$"
-exclude = "^mise\\.lock$"
+
+[[repos.hooks]]
+id = "justfile-format-check"
+name = "Check justfile formatting"
+entry = "mise exec -- just --fmt --check --unstable"
+language = "system"
+files = "^justfile$"
+pass_filenames = false
 
 [[repos.hooks]]
 id = "rumdl-check"
@@ -53,6 +64,14 @@ name = "Check Markdown files with rumdl"
 entry = "mise exec -- rumdl check --deny-config-warnings"
 language = "system"
 files = "\\.md$"
+
+[[repos.hooks]]
+id = "rumdl-config-all"
+name = "Check all Markdown files when .rumdl.toml changes"
+entry = "mise exec -- rumdl check --deny-config-warnings ."
+language = "system"
+files = "^\\.rumdl\\.toml$"
+pass_filenames = false
 
 [[repos.hooks]]
 id = "pinact-check"
@@ -74,3 +93,12 @@ name = "Audit GitHub Actions workflows for security issues"
 entry = "mise exec -- zizmor --no-progress"
 language = "system"
 files = "^\\.github/workflows/.*\\.ya?ml$"
+
+[[repos.hooks]]
+id = "cargo-test"
+name = "Run test suite before push"
+entry = "cargo test --locked"
+language = "system"
+stages = ["pre-push"]
+always_run = true
+pass_filenames = false

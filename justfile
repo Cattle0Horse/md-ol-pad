@@ -9,7 +9,7 @@ default:
 [group('setup')]
 install:
     mise install --locked
-    mise exec -- prek install
+    mise exec -- prek install -t pre-commit -t pre-push
 
 # 将 GitHub Actions 引用锁定或升级为完整 Commit SHA
 [group('dev')]
@@ -85,10 +85,10 @@ lint-md *args=".":
 
 # 检查 GitHub Actions 语法、安全与完整 Commit SHA 锁定
 [group('check')]
-lint-workflows *args=".github/workflows":
+lint-workflows:
     mise exec -- pinact run --fix=false --no-api
     mise exec -- actionlint
-    mise exec -- zizmor --no-progress {{ args }}
+    mise exec -- zizmor --no-progress .github/workflows
 
 # 全仓静态检查与测试
 [group('check')]
