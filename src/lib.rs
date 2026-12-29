@@ -1,14 +1,20 @@
+//! Align Markdown and MDX ordered list markers with dynamic leading zeros.
+//!
+//! Architecture layers (strictly acyclic, top-down only):
+//! - `cli`: process/CLI entrypoint, argument parsing, diagnostics, exit codes
+//! - `files`: `.gitignore`-aware file discovery (`ignore`), `--exclude` filtering, batch file I/O
+//! - `format` + `mask`: pure in-memory masking, AST parsing, layout planning, and patching
+
 #[doc(hidden)]
 pub mod cli;
-#[doc(hidden)]
-pub mod files;
+mod files;
 mod format;
 mod mask;
 
 /// Options controlling how a Markdown or MDX document is formatted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
-    /// Treat input as MDX (enables native MDX parsing with byte-preserving mask fallback).
+    /// Treat input as MDX (uses native MDX parsing; leaves document unchanged if parsing fails).
     pub mdx: bool,
 }
 

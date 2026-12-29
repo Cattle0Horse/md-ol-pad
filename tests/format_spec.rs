@@ -252,7 +252,7 @@ fn skips_frontmatter_code_blocks_math_blocks_and_html_comments() {
 }
 
 #[test]
-fn handles_native_mdx_with_multibyte_utf8_and_fallback_for_non_standard_mdx() {
+fn handles_native_mdx_with_multibyte_utf8_and_skips_invalid_mdx() {
     let mdx = [
         "---",
         "title: 中文标题",
@@ -293,34 +293,18 @@ fn handles_native_mdx_with_multibyte_utf8_and_fallback_for_non_standard_mdx() {
     assert_eq!(formatted, expected_mdx);
     assert!(!fmt_mdx(&formatted).1);
 
-    // Non-standard MDX containing HTML comments and bare `<` triggers the byte-preserving
-    // mask fallback without failing or corrupting multibyte offsets.
-    let non_standard_mdx = [
-        "import { Box } from \"./Box\"",
-        "export const sample = `",
-        "1. 示例",
-        "10. 示例",
-        "`",
+    // Invalid MDX (e.g. HTML comments disallowed in MDX 2) fails native parsing and is skipped
+    // safely without modifying the file.
+    let invalid_mdx = [
+        "<!-- HTML 注释在 MDX 2 中非法 -->",
         "",
-        "<!-- HTML 注释 1. 跳过 10. 跳过 -->",
-        "",
-        "当 x < 10 时：",
-        "",
-        "{/* 中文注释 1. a 10. b */}",
-        "",
-        "<Box title=\"中文标题\" />",
-        "",
-        "1. 真实列表项一",
-        "10. 真实列表项十",
+        "1. 第一项",
+        "10. 第十项",
         "",
     ]
     .join("\n");
 
-    let expected_fallback = non_standard_mdx.replace("1. 真实列表项一", "01. 真实列表项一");
-    let (fallback_out, fallback_changed) = fmt_mdx(&non_standard_mdx);
-    assert!(fallback_changed);
-    assert_eq!(fallback_out, expected_fallback);
-    assert!(!fmt_mdx(&fallback_out).1);
+    assert_eq!(fmt_mdx(&invalid_mdx), (invalid_mdx, false));
 }
 
 #[test]
@@ -534,29 +518,4 @@ fn adjusts_continuations_for_same_line_list_and_blockquote() {
         .replace("10. nested 10", "2. nested 2")
         .replace("10. outer 10", "2. outer 2");
     assert_eq!(fmt_md(&restored_input).0, expected_restored);
-}
-
-#[test]
-fn mdx_fallback_does_not_pair_stray_backtick_across_paragraphs_into_export() {
-    let mdx = [
-        "<!-- HTML comment triggers fallback masker -->",
-        "",
-        "A stray ` in prose.",
-        "",
-        "export const sample = `",
-        "1. inside export",
-        "10. inside export",
-        "`",
-        "",
-        "1. real first",
-        "10. real tenth",
-        "",
-    ]
-    .join("\n");
-
-    let expected = mdx.replace("1. real first", "01. real first");
-    let (formatted, changed) = fmt_mdx(&mdx);
-    assert!(changed);
-    assert_eq!(formatted, expected);
-    assert!(!fmt_mdx(&formatted).1);
 }

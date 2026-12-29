@@ -13,6 +13,7 @@ name = "md-ol-pad"
 path = "src/main.rs"
 
 [dependencies]
+ignore = "0.4"
 lexopt = "0.3"
 markdown = "1.0"
 
