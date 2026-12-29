@@ -1,0 +1,15 @@
+- id: md-ol-pad
+  name: Align Markdown/MDX ordered list markers with leading zeros
+  description: Aligns consecutive Markdown and MDX ordered list markers with dynamic leading zeros and exits non-zero when files are modified.
+  entry: md-ol-pad --fail-on-change
+  language: rust
+  files: '\.mdx?$'
+  require_serial: false
+
+- id: md-ol-pad-check
+  name: Check Markdown/MDX ordered list leading zeros
+  description: Verifies Markdown and MDX ordered list markers are aligned with dynamic leading zeros without modifying files.
+  entry: md-ol-pad --check
+  language: rust
+  files: '\.mdx?$'
+  require_serial: false

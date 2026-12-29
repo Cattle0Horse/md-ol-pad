@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: md-ol-pad.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: md-ol-pad
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke check binary
+        shell: bash
+        run: "./target/${{ matrix.target }}/release/${{ matrix.bin }} --version"
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "stage/md-ol-pad-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/md-ol-pad-$tag-${{ matrix.target }}.zip" -Force
+      - name: Package Linux archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ github.ref_name }}"
+          STAGE="stage/md-ol-pad-${TAG}-${{ matrix.target }}"
+          mkdir -p "$STAGE" dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" LICENSE README.md "$STAGE/"
+          tar -czf "dist/md-ol-pad-${TAG}-${{ matrix.target }}.tar.gz" -C "$STAGE" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release & Scoop Manifest
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and Scoop manifest
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          WIN_ZIP="md-ol-pad-${TAG}-x86_64-pc-windows-msvc.zip"
+
+          (cd dist && sha256sum md-ol-pad-* > SHA256SUMS.txt)
+          WIN_SHA256="$(awk -v file="$WIN_ZIP" '$2 == file { print $1 }' dist/SHA256SUMS.txt)"
+          test -n "$WIN_SHA256"
+
+          cat > dist/md-ol-pad.json <<EOF
+          {
+            "version": "${VERSION}",
+            "description": "Align Markdown and MDX ordered list markers with dynamic leading zeros",
+            "homepage": "https://github.com/${REPO}",
+            "license": "MIT",
+            "architecture": {
+              "64bit": {
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/${WIN_ZIP}",
+                "hash": "${WIN_SHA256}"
+              }
+            },
+            "bin": "md-ol-pad.exe",
+            "checkver": "github",
+            "autoupdate": {
+              "architecture": {
+                "64bit": {
+                  "url": "https://github.com/${REPO}/releases/download/v\$version/md-ol-pad-v\$version-x86_64-pc-windows-msvc.zip"
+                }
+              },
+              "hash": {
+                "url": "\$baseurl/SHA256SUMS.txt"
+              }
+            }
+          }
+          EOF
+          jq empty dist/md-ol-pad.json
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --generate-notes --title "$TAG"
+          fi

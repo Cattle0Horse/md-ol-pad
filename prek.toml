@@ -1,0 +1,53 @@
+#:schema https://www.schemastore.org/prek.json
+
+default_stages = ["pre-commit"]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-merge-conflict" },
+  { id = "check-toml" },
+  { id = "check-yaml" },
+  { id = "end-of-file-fixer" },
+  { id = "trailing-whitespace" },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "Check Rust formatting"
+entry = "cargo fmt --check"
+language = "system"
+files = "\\.rs$"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "Lint Rust with clippy"
+entry = "cargo clippy --all-targets -- -D warnings"
+language = "system"
+files = "(^Cargo\\.(toml|lock)$|\\.rs$)"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "tombi-lint"
+name = "Lint TOML files and schemas"
+entry = "tombi lint --error-on-warnings"
+language = "system"
+files = "\\.toml$"
+
+[[repos.hooks]]
+id = "tombi-format-check"
+name = "Check TOML formatting"
+entry = "tombi format --check"
+language = "system"
+files = "\\.toml$"
+
+[[repos.hooks]]
+id = "rumdl-check"
+name = "Check Markdown files with rumdl"
+entry = "rumdl check --deny-config-warnings"
+language = "system"
+files = "\\.md$"
