@@ -68,7 +68,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
-        run: "./target/${TARGET}/release/${BIN} --version"
+        run: |
+          "./target/${TARGET}/release/${BIN}" --version
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
