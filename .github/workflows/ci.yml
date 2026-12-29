@@ -53,7 +53,13 @@ jobs:
           version: "2026.12.21"
       - name: Check TOML, justfile, Markdown, and workflows
         shell: bash
-        run: just format-toml-check format-justfile-check format-md-check lint-toml lint-md lint-workflows
+        run: |
+          just format-toml-check
+          just format-justfile-check
+          just format-md-check
+          just lint-toml
+          just lint-md
+          just lint-workflows
 
   prek-smoke:
     name: prek remote hook smoke test
