@@ -17,6 +17,7 @@
 - **幂等与双向可逆**：连续执行两轮结果必须零变化；列表缩减回 10 项以下时必须同步移除多余前导零与对应的续行缩进空格。
 - **退出码契约**：`0` 表示通过或 write 模式完成，`1` 表示 `--check` 发现未对齐或 `--fail-on-change` 改写了文件，`2` 表示参数或 I/O 错误。
 - **日期版本发布**：对外 Git tag 采用日历版本（CalVer）`YYYY.MM.DD`（同日修订加 `.N`，如 `2026.12.29.1`），不在 tag 中加 `v` 前缀；因 Cargo 强制要求无前导零 SemVer，`Cargo.toml` 保留合规 SemVer，Release 构建通过 `MD_OL_PAD_VERSION` 环境变量将日期 tag 注入 `--version`。
+- **工作流安全与版本锁定**：`.github/workflows/` 中所有第三方 `uses:` 必须锁定完整 40 位 Commit SHA 并保留版本注释，显式固定工具版本（Rust toolchain、`prek-version`），顶层声明 `permissions: {}`、按 job 授予最小权限，`actions/checkout` 设置 `persist-credentials: false`，且不将上下文表达式直接插值进 `run:`。
 
 ## 验证入口
 
