@@ -61,6 +61,12 @@ fn glob_matcher_covers_segments_wildcards_and_bounded_backtracking() {
     assert!(!glob_match("*.md", "docs/README.md"));
     assert!(glob_match("**/*.md", "README.md"));
     assert!(glob_match("**/*.md", "a/b/c.md"));
+    assert!(glob_match("**/foo.md", "foo.md"));
+    assert!(glob_match("**/foo.md", "a/b/foo.md"));
+    assert!(!glob_match("**/foo.md", "barfoo.md"));
+    assert!(!glob_match("**/foo.md", "a/barfoo.md"));
+    assert!(glob_match("docs/**/foo.md", "docs/foo.md"));
+    assert!(!glob_match("docs/**/foo.md", "docs/barfoo.md"));
     assert!(glob_match(
         ".agents/skills/modern-web-guidance/**",
         ".agents/skills/modern-web-guidance/SKILL.md"
@@ -193,11 +199,13 @@ fn git_repo_respects_gitignore_handles_deleted_tracked_files_and_explicit_paths(
     assert!(cfg_ok);
 
     fs::create_dir_all(root.join("notes/ignored-sub")).unwrap();
+    fs::create_dir_all(root.join("docs/sub")).unwrap();
     fs::write(root.join(".gitignore"), "ignored.md\nnotes/ignored-sub/\n").unwrap();
 
     let tracked = root.join("tracked.md");
     let cjk = root.join("中文笔记.md");
     let untracked = root.join("untracked.md");
+    let nested_doc = root.join("docs/sub/guide.md");
     let ignored_root = root.join("ignored.md");
     let ignored_nested = root.join("notes/ignored-sub/sub.md");
     let deleted_later = root.join("deleted.md");
@@ -206,6 +214,7 @@ fn git_repo_respects_gitignore_handles_deleted_tracked_files_and_explicit_paths(
     fs::write(&tracked, unpadded).unwrap();
     fs::write(&cjk, unpadded).unwrap();
     fs::write(&untracked, unpadded).unwrap();
+    fs::write(&nested_doc, unpadded).unwrap();
     fs::write(&ignored_root, unpadded).unwrap();
     fs::write(&ignored_nested, unpadded).unwrap();
     fs::write(&deleted_later, unpadded).unwrap();
@@ -215,6 +224,7 @@ fn git_repo_respects_gitignore_handles_deleted_tracked_files_and_explicit_paths(
             "add",
             "tracked.md",
             "中文笔记.md",
+            "docs/sub/guide.md",
             "deleted.md",
             ".gitignore",
         ])
@@ -231,8 +241,18 @@ fn git_repo_respects_gitignore_handles_deleted_tracked_files_and_explicit_paths(
     assert!(err.contains("tracked.md"));
     assert!(err.contains("中文笔记.md"));
     assert!(err.contains("untracked.md"));
+    assert!(err.contains("docs/sub/guide.md"));
     assert!(!err.contains("ignored.md"));
     assert!(!err.contains("sub.md"));
+
+    // Backslash directory excludes (Windows-style) also filter Git-listed POSIX paths.
+    let (code, _, err) = run_cli(&["--check", "--exclude", r"docs\sub"], root, "");
+    assert_eq!(code, EXIT_UNFORMATTED);
+    assert!(!err.contains("docs/sub/guide.md"));
+
+    let (code, _, err) = run_cli(&["--check", "--exclude", r".\docs\sub\"], root, "");
+    assert_eq!(code, EXIT_UNFORMATTED);
+    assert!(!err.contains("docs/sub/guide.md"));
 
     // Duplicate lexical forms of the same path are deduplicated.
     let (code, _, err) = run_cli(&["--check", "tracked.md", "./tracked.md"], root, "");
@@ -308,5 +328,17 @@ fn readme_documents_every_cli_long_flag_from_help_output() {
     assert_eq!(
         help_flags, readme_flags,
         "CLI flags in `src/cli.rs` HELP_TEXT and `README.md` drifted"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn normalize_display_path_avoids_double_slash_after_drive_prefix() {
+    assert_eq!(
+        md_ol_pad::files::normalize_display_path(
+            Path::new(r"C:\repo"),
+            Path::new(r"C:\other\guide.md")
+        ),
+        "C:/other/guide.md"
     );
 }

@@ -183,6 +183,47 @@ fn digit_width(value: u64) -> usize {
     width
 }
 
+fn visual_column(prefix: &str) -> usize {
+    let mut col = 0;
+    for ch in prefix.chars() {
+        if ch == '\t' {
+            col += 4 - (col % 4);
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+/// Returns `(byte_len, visual_cols)` of leading horizontal whitespace (`' '` / `'\t'`) starting
+/// at `from`, accounting for CommonMark 4-column tab stops relative to `start_col`.
+fn leading_ws_columns(line: &[u8], from: usize, start_col: usize) -> (usize, usize) {
+    let mut byte_len = 0;
+    let mut col = start_col;
+    while from + byte_len < line.len() {
+        match line[from + byte_len] {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => break,
+        }
+        byte_len += 1;
+    }
+    (byte_len, col - start_col)
+}
+
+fn required_content_indent_cols(
+    line: &[u8],
+    prefix_col: usize,
+    marker_end_offset: usize,
+    marker_end_col: usize,
+) -> usize {
+    let mut post_cols = leading_ws_columns(line, marker_end_offset, marker_end_col).1;
+    if is_blank_after(line, marker_end_offset) || post_cols >= 5 || post_cols == 0 {
+        post_cols = 1;
+    }
+    (marker_end_col - prefix_col) + post_cols
+}
+
 fn offset_after_blockquotes(line: &[u8], blockquote_depth: usize) -> Option<usize> {
     if blockquote_depth == 0 {
         return Some(0);
@@ -206,12 +247,20 @@ fn offset_after_blockquotes(line: &[u8], blockquote_depth: usize) -> Option<usiz
     }
 }
 
-fn count_leading_spaces(line: &[u8], from: usize) -> usize {
-    let mut count = 0;
-    while from + count < line.len() && line[from + count] == b' ' {
-        count += 1;
+/// Finds the byte offset immediately after the innermost enclosing blockquote `>` on a list
+/// item's opening line, allowing preceding outer list markers on the same line (e.g. `- > 1.`).
+fn first_line_prefix_offset(
+    line: &[u8],
+    marker_in_line: usize,
+    blockquote_depth: usize,
+) -> Option<usize> {
+    if blockquote_depth == 0 {
+        return Some(0);
     }
-    count
+    line[..marker_in_line]
+        .iter()
+        .rposition(|&b| b == b'>')
+        .map(|idx| idx + 1)
 }
 
 fn is_blank_after(line: &[u8], from: usize) -> bool {
@@ -223,7 +272,15 @@ fn collect_ordered_list_edits(tree: &Node, body: &str) -> Vec<TextEdit> {
     let mut marker_edits = Vec::new();
     let mut indent_deltas: BTreeMap<(usize, usize), isize> = BTreeMap::new();
 
-    visit_node(tree, 0, body, &lines, &mut marker_edits, &mut indent_deltas);
+    visit_node(
+        tree,
+        0,
+        false,
+        body,
+        &lines,
+        &mut marker_edits,
+        &mut indent_deltas,
+    );
 
     let mut edits = marker_edits;
     let body_bytes = body.as_bytes();
@@ -233,21 +290,52 @@ fn collect_ordered_list_edits(tree: &Node, body: &str) -> Vec<TextEdit> {
         }
         let line_info = lines[line_index];
         let line = &body_bytes[line_info.start..line_info.content_end];
-        let edit_offset = line_info.start + prefix_offset;
+        let ws_start = line_info.start + prefix_offset;
+        let prefix_col = visual_column(&body[line_info.start..ws_start]);
+        let (ws_len, ws_cols) = leading_ws_columns(line, prefix_offset, prefix_col);
+        let ws_end = ws_start + ws_len;
+        let has_tab = line[prefix_offset..prefix_offset + ws_len].contains(&b'\t');
+
         if delta > 0 {
+            // When leading indentation contains tabs, insert spaces after the tab prefix so a
+            // following tab stop does not absorb the added spaces.
+            let insert_at = if has_tab { ws_end } else { ws_start };
             edits.push(TextEdit {
-                start: edit_offset,
-                end: edit_offset,
+                start: insert_at,
+                end: insert_at,
                 replacement: " ".repeat(delta as usize),
             });
         } else {
-            let removable = (-delta as usize).min(count_leading_spaces(line, prefix_offset));
-            if removable > 0 {
-                edits.push(TextEdit {
-                    start: edit_offset,
-                    end: edit_offset + removable,
-                    replacement: String::new(),
-                });
+            let remove_cols = (-delta) as usize;
+            if !has_tab {
+                let removable = remove_cols.min(ws_len);
+                if removable > 0 {
+                    edits.push(TextEdit {
+                        start: ws_start,
+                        end: ws_start + removable,
+                        replacement: String::new(),
+                    });
+                }
+            } else {
+                let trailing_spaces = line[prefix_offset..prefix_offset + ws_len]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b' ')
+                    .count();
+                if trailing_spaces >= remove_cols {
+                    edits.push(TextEdit {
+                        start: ws_end - remove_cols,
+                        end: ws_end,
+                        replacement: String::new(),
+                    });
+                } else {
+                    let target_cols = ws_cols.saturating_sub(remove_cols);
+                    edits.push(TextEdit {
+                        start: ws_start,
+                        end: ws_end,
+                        replacement: " ".repeat(target_cols),
+                    });
+                }
             }
         }
     }
@@ -255,25 +343,34 @@ fn collect_ordered_list_edits(tree: &Node, body: &str) -> Vec<TextEdit> {
     edits
 }
 
+fn list_interrupts_paragraph(prev_sibling: Option<&Node>, node: &Node) -> bool {
+    let (Some(Node::Paragraph(para)), Node::List(list)) = (prev_sibling, node) else {
+        return false;
+    };
+    let (Some(para_pos), Some(list_pos)) = (para.position.as_ref(), list.position.as_ref()) else {
+        return false;
+    };
+    list_pos.start.line <= para_pos.end.line + 1
+}
+
 fn visit_node(
     node: &Node,
     blockquote_depth: usize,
+    interrupts_paragraph: bool,
     body: &str,
     lines: &[LineInfo],
     marker_edits: &mut Vec<TextEdit>,
     indent_deltas: &mut BTreeMap<(usize, usize), isize>,
 ) {
     if let Node::Blockquote(bq) = node {
-        for child in &bq.children {
-            visit_node(
-                child,
-                blockquote_depth + 1,
-                body,
-                lines,
-                marker_edits,
-                indent_deltas,
-            );
-        }
+        visit_children(
+            &bq.children,
+            blockquote_depth + 1,
+            body,
+            lines,
+            marker_edits,
+            indent_deltas,
+        );
         return;
     }
 
@@ -284,6 +381,7 @@ fn visit_node(
         collect_list_edits(
             &list.children,
             blockquote_depth,
+            interrupts_paragraph,
             body,
             lines,
             marker_edits,
@@ -292,22 +390,44 @@ fn visit_node(
     }
 
     if let Some(children) = node.children() {
-        for child in children {
-            visit_node(
-                child,
-                blockquote_depth,
-                body,
-                lines,
-                marker_edits,
-                indent_deltas,
-            );
-        }
+        visit_children(
+            children,
+            blockquote_depth,
+            body,
+            lines,
+            marker_edits,
+            indent_deltas,
+        );
+    }
+}
+
+fn visit_children(
+    children: &[Node],
+    blockquote_depth: usize,
+    body: &str,
+    lines: &[LineInfo],
+    marker_edits: &mut Vec<TextEdit>,
+    indent_deltas: &mut BTreeMap<(usize, usize), isize>,
+) {
+    for (idx, child) in children.iter().enumerate() {
+        let prev = idx.checked_sub(1).and_then(|i| children.get(i));
+        let interrupts = list_interrupts_paragraph(prev, child);
+        visit_node(
+            child,
+            blockquote_depth,
+            interrupts,
+            body,
+            lines,
+            marker_edits,
+            indent_deltas,
+        );
     }
 }
 
 fn collect_list_edits(
     children: &[Node],
     blockquote_depth: usize,
+    interrupts_paragraph: bool,
     body: &str,
     lines: &[LineInfo],
     marker_edits: &mut Vec<TextEdit>,
@@ -355,6 +475,13 @@ fn collect_list_edits(
     }
 
     let target_width = digit_width(max_number);
+    // In `markdown-rs` 1.0 / `micromark` (micromark/micromark#254), only a literal `1.` — not
+    // `01.` — interrupts an immediately preceding paragraph without a blank line. Padding such a
+    // list would collapse it into paragraph text and break idempotency/reversibility.
+    if interrupts_paragraph && target_width > 1 {
+        return;
+    }
+
     let body_bytes = body.as_bytes();
 
     for entry in &parsed_items {
@@ -374,18 +501,37 @@ fn collect_list_edits(
         // list nesting and column alignment stay intact when the marker width grows or shrinks.
         let first_line_info = lines[entry.start_line];
         let first_line = &body_bytes[first_line_info.start..first_line_info.content_end];
-        let Some(first_prefix_offset) = offset_after_blockquotes(first_line, blockquote_depth)
+        let marker_in_line = entry.start_offset - first_line_info.start;
+        let Some(first_prefix_offset) =
+            first_line_prefix_offset(first_line, marker_in_line, blockquote_depth)
         else {
             continue;
         };
 
-        let marker_end_in_line =
-            (entry.start_offset - first_line_info.start) + entry.raw_digits_len + 1;
-        let mut post_spaces = count_leading_spaces(first_line, marker_end_in_line);
-        if is_blank_after(first_line, marker_end_in_line) || post_spaces >= 5 || post_spaces == 0 {
-            post_spaces = 1;
+        let marker_end_in_line = marker_in_line + entry.raw_digits_len + 1;
+        let first_prefix_col = visual_column(
+            &body[first_line_info.start..first_line_info.start + first_prefix_offset],
+        );
+        let old_marker_end_col =
+            visual_column(&body[first_line_info.start..first_line_info.start + marker_end_in_line]);
+        let new_marker_end_col = (old_marker_end_col as isize + delta) as usize;
+
+        let old_required_cols = required_content_indent_cols(
+            first_line,
+            first_prefix_col,
+            marker_end_in_line,
+            old_marker_end_col,
+        );
+        let new_required_cols = required_content_indent_cols(
+            first_line,
+            first_prefix_col,
+            marker_end_in_line,
+            new_marker_end_col,
+        );
+        let indent_delta = new_required_cols as isize - old_required_cols as isize;
+        if indent_delta == 0 {
+            continue;
         }
-        let required_spaces_after_prefix = marker_end_in_line - first_prefix_offset + post_spaces;
 
         for (line_index, line_info) in lines
             .iter()
@@ -400,11 +546,12 @@ fn collect_list_edits(
             if is_blank_after(line, prefix_offset) {
                 continue;
             }
-            let spaces = count_leading_spaces(line, prefix_offset);
-            if spaces >= required_spaces_after_prefix {
+            let prefix_col = visual_column(&body[line_info.start..line_info.start + prefix_offset]);
+            let (_, ws_cols) = leading_ws_columns(line, prefix_offset, prefix_col);
+            if ws_cols >= old_required_cols {
                 *indent_deltas
                     .entry((line_index, prefix_offset))
-                    .or_insert(0) += delta;
+                    .or_insert(0) += indent_delta;
             }
         }
     }

@@ -145,7 +145,10 @@ pub(crate) fn mask_mdx_non_markdown(body: &str) -> String {
             while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
                 ticks += 1;
             }
-            if let Some(close_end) = find_inline_code_close(bytes, i + ticks, ticks) {
+            let scan_limit = fenced_spans
+                .get(span_cursor)
+                .map_or(bytes.len(), |&(start, _)| start);
+            if let Some(close_end) = find_inline_code_close(bytes, i + ticks, scan_limit, ticks) {
                 i = close_end;
                 continue;
             }
@@ -369,11 +372,29 @@ fn collect_fenced_code_spans(bytes: &[u8], from: usize) -> Vec<(usize, usize)> {
     spans
 }
 
-fn find_inline_code_close(bytes: &[u8], mut i: usize, ticks: usize) -> Option<usize> {
-    while i < bytes.len() {
+fn find_inline_code_close(bytes: &[u8], mut i: usize, limit: usize, ticks: usize) -> Option<usize> {
+    let end = limit.min(bytes.len());
+    while i < end {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            if bytes[i] == b'\r' && i + 1 < end && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            // In CommonMark, inline code spans cannot cross blank lines (paragraph boundaries).
+            let mut probe = i;
+            while probe < end && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
+                probe += 1;
+            }
+            if probe >= end || bytes[probe] == b'\n' || bytes[probe] == b'\r' {
+                return None;
+            }
+            i = probe;
+            continue;
+        }
         if bytes[i] == b'`' {
             let mut count = 1;
-            while i + count < bytes.len() && bytes[i + count] == b'`' {
+            while i + count < end && bytes[i + count] == b'`' {
                 count += 1;
             }
             if count == ticks {

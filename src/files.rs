@@ -76,13 +76,19 @@ pub fn is_mdx_path(path: &Path) -> bool {
 pub fn normalize_display_path(cwd: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(cwd).unwrap_or(path);
     let mut parts = Vec::new();
+    let mut has_prefix = false;
     for comp in rel.components() {
         match comp {
             Component::CurDir => {}
             Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
             Component::ParentDir => parts.push("..".to_string()),
-            Component::RootDir => parts.push(String::new()),
+            Component::RootDir => {
+                if !has_prefix {
+                    parts.push(String::new());
+                }
+            }
             Component::Prefix(prefix) => {
+                has_prefix = true;
                 parts.push(prefix.as_os_str().to_string_lossy().into_owned());
             }
         }
@@ -124,13 +130,12 @@ fn glob_match_dp(
             while next_pi < pat.len() && pat[next_pi] == '*' {
                 next_pi += 1;
             }
-            // Allow `**/` to match zero directory segments (e.g. `**/foo.md` matches `foo.md`).
+            // Allow `**/` to match zero directory segments (e.g. `**/foo.md` matches `foo.md`)
+            // only at path start or immediately after `/`, never mid-segment.
             let skip_slash = next_pi < pat.len() && pat[next_pi] == '/';
-            let zero_match = if skip_slash {
-                glob_match_dp(pat, txt, next_pi + 1, ti, memo)
-            } else {
-                glob_match_dp(pat, txt, next_pi, ti, memo)
-            };
+            let can_skip_slash = skip_slash && (ti == 0 || txt[ti - 1] == '/');
+            let zero_match = (can_skip_slash && glob_match_dp(pat, txt, next_pi + 1, ti, memo))
+                || glob_match_dp(pat, txt, next_pi, ti, memo);
             zero_match || (ti < txt.len() && glob_match_dp(pat, txt, pi, ti + 1, memo))
         } else {
             // Single `*` matches anything except `/`.
@@ -201,7 +206,8 @@ fn match_char_class(
 
 fn is_excluded(rel_posix: &str, excludes: &[String]) -> bool {
     excludes.iter().any(|pattern| {
-        let trimmed = pattern.trim_start_matches("./").trim_end_matches('/');
+        let normalized = pattern.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_end_matches('/');
         if trimmed.is_empty() {
             return false;
         }

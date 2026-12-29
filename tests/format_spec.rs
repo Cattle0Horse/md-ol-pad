@@ -399,3 +399,164 @@ fn handles_indented_top_level_lists_and_blank_first_line_items() {
     assert_eq!(formatted, expected);
     assert!(!fmt_md(&formatted).1);
 }
+
+#[test]
+fn skips_paragraph_interrupting_lists_while_padding_blank_line_separated_ones() {
+    let top_level = "Steps:\n1. first\n10. tenth\n";
+    assert_eq!(fmt_md(top_level), (top_level.to_string(), false));
+
+    let tight_under_bullet = "- parent\n  1. child 1\n  10. child 10\n";
+    assert_eq!(
+        fmt_md(tight_under_bullet),
+        (tight_under_bullet.to_string(), false)
+    );
+
+    // Outer list is not interrupting a paragraph and still pads + shifts the nested block,
+    // while the tight inner list keeps literal `1.` so it stays a nested list in CommonMark.
+    let tight_nested_ordered = [
+        "1. outer 1",
+        "   1. inner 1",
+        "   10. inner 10",
+        "10. outer 10",
+        "",
+    ]
+    .join("\n");
+    let expected_tight = [
+        "01. outer 1",
+        "    1. inner 1",
+        "    10. inner 10",
+        "10. outer 10",
+        "",
+    ]
+    .join("\n");
+    let (formatted, changed) = fmt_md(&tight_nested_ordered);
+    assert!(changed);
+    assert_eq!(formatted, expected_tight);
+    assert!(!fmt_md(&formatted).1);
+
+    // Separating the inner list with a blank line lets both levels pad safely.
+    let separated_nested = [
+        "1. outer 1",
+        "",
+        "   1. inner 1",
+        "   10. inner 10",
+        "10. outer 10",
+        "",
+    ]
+    .join("\n");
+    let expected_separated = [
+        "01. outer 1",
+        "",
+        "    01. inner 1",
+        "    10. inner 10",
+        "10. outer 10",
+        "",
+    ]
+    .join("\n");
+    let (sep_out, sep_changed) = fmt_md(&separated_nested);
+    assert!(sep_changed);
+    assert_eq!(sep_out, expected_separated);
+    assert!(!fmt_md(&sep_out).1);
+
+    // Trimming redundant zeros on subsequent items keeps literal `1.` intact.
+    let trim_later = "Steps:\n1. first\n02. second\n";
+    assert_eq!(
+        fmt_md(trim_later),
+        ("Steps:\n1. first\n2. second\n".to_string(), true)
+    );
+}
+
+#[test]
+fn handles_tab_indented_continuations_and_post_marker_tabs_reversibly() {
+    let tab_nested = "1. outer 1\n\n\t01. inner 1\n\t02. inner 2\n100. outer 100\n";
+    let expected = "001. outer 1\n\n\t  1. inner 1\n\t  2. inner 2\n100. outer 100\n";
+
+    let (formatted, changed) = fmt_md(tab_nested);
+    assert!(changed);
+    assert_eq!(formatted, expected);
+    assert!(!fmt_md(&formatted).1);
+
+    // Shrinking outer list back below 10 removes the added spaces after `\t`.
+    let shrunk = expected.replace("100. outer 100", "002. outer 2");
+    assert_eq!(
+        fmt_md(&shrunk).0,
+        "1. outer 1\n\n\t1. inner 1\n\t2. inner 2\n2. outer 2\n"
+    );
+
+    // `1.\t` -> `01.\t` lands on the same 4-column tab stop, so continuation stays at 4 spaces.
+    let same_stop = "1.\tfirst\n    cont\n10.\ttenth\n";
+    assert_eq!(fmt_md(same_stop).0, "01.\tfirst\n    cont\n10.\ttenth\n");
+
+    // `1.\t` -> `001.\t` crosses column 4 to tab stop 8, shifting continuation by +4 spaces.
+    let next_stop = "1.\tfirst\n    cont\n100.\thundredth\n";
+    let expected_next = "001.\tfirst\n        cont\n100.\thundredth\n";
+    let (next_out, next_changed) = fmt_md(next_stop);
+    assert!(next_changed);
+    assert_eq!(next_out, expected_next);
+    assert!(!fmt_md(&next_out).1);
+}
+
+#[test]
+fn adjusts_continuations_for_same_line_list_and_blockquote() {
+    let bullet_bq = ["- > 1. nested", "  >    - sub", "  > 10. nested 10", ""].join("\n");
+    let expected_bullet_bq =
+        ["- > 01. nested", "  >     - sub", "  > 10. nested 10", ""].join("\n");
+    let (out, changed) = fmt_md(&bullet_bq);
+    assert!(changed);
+    assert_eq!(out, expected_bullet_bq);
+    assert!(!fmt_md(&out).1);
+
+    let ordered_bq = [
+        "1. > 1. nested",
+        "   >    cont",
+        "   > 10. nested 10",
+        "10. outer 10",
+        "",
+    ]
+    .join("\n");
+    let expected_ordered_bq = [
+        "01. > 01. nested",
+        "    >     cont",
+        "    > 10. nested 10",
+        "10. outer 10",
+        "",
+    ]
+    .join("\n");
+    let (out2, changed2) = fmt_md(&ordered_bq);
+    assert!(changed2);
+    assert_eq!(out2, expected_ordered_bq);
+    assert!(!fmt_md(&out2).1);
+
+    let restored_input = expected_ordered_bq
+        .replace("10. nested 10", "02. nested 2")
+        .replace("10. outer 10", "02. outer 2");
+    let expected_restored = ordered_bq
+        .replace("10. nested 10", "2. nested 2")
+        .replace("10. outer 10", "2. outer 2");
+    assert_eq!(fmt_md(&restored_input).0, expected_restored);
+}
+
+#[test]
+fn mdx_fallback_does_not_pair_stray_backtick_across_paragraphs_into_export() {
+    let mdx = [
+        "<!-- HTML comment triggers fallback masker -->",
+        "",
+        "A stray ` in prose.",
+        "",
+        "export const sample = `",
+        "1. inside export",
+        "10. inside export",
+        "`",
+        "",
+        "1. real first",
+        "10. real tenth",
+        "",
+    ]
+    .join("\n");
+
+    let expected = mdx.replace("1. real first", "01. real first");
+    let (formatted, changed) = fmt_mdx(&mdx);
+    assert!(changed);
+    assert_eq!(formatted, expected);
+    assert!(!fmt_mdx(&formatted).1);
+}
