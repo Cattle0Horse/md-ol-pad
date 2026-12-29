@@ -5,6 +5,17 @@ set shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 default:
     @just --list
 
+# 安装锁定开发工具链并注册本地 prek Git hooks
+[group('setup')]
+install:
+    mise install --locked
+    mise exec -- prek install
+
+# 将 GitHub Actions 引用锁定或升级为完整 Commit SHA
+[group('dev')]
+pin-workflows *args:
+    mise exec -- pinact run {{ args }}
+
 # 格式化全仓受管文件
 [group('format')]
 format: format-rust format-toml format-justfile format-md
@@ -26,36 +37,36 @@ format-rust-check:
 # 使用 tombi 格式化 TOML 文件
 [group('format')]
 format-toml *args:
-    tombi format {{ args }}
+    mise exec -- tombi format {{ args }}
 
 # 检查 TOML 文件格式
 [group('format')]
 format-toml-check *args:
-    tombi format --check {{ args }}
+    mise exec -- tombi format --check {{ args }}
 
 # 格式化 justfile
 [group('format')]
 format-justfile:
-    just --fmt --unstable
+    mise exec -- just --fmt --unstable
 
 # 检查 justfile 格式
 [group('format')]
 format-justfile-check:
-    just --fmt --check --unstable
+    mise exec -- just --fmt --check --unstable
 
 # 使用 rumdl 格式化 Markdown 文件
 [group('format')]
 format-md *args=".":
-    rumdl fmt --deny-config-warnings {{ args }}
+    mise exec -- rumdl fmt --deny-config-warnings {{ args }}
 
 # 检查 Markdown 文件格式
 [group('format')]
 format-md-check *args=".":
-    rumdl fmt --check --deny-config-warnings {{ args }}
+    mise exec -- rumdl fmt --check --deny-config-warnings {{ args }}
 
-# 全仓静态 Lint
+# 全仓静态 Lint（Rust、TOML、Markdown、GitHub Actions）
 [group('check')]
-lint: lint-rust lint-toml lint-md
+lint: lint-rust lint-toml lint-md lint-workflows
 
 # 运行 clippy（所有告警视为错误）
 [group('check')]
@@ -65,12 +76,19 @@ lint-rust:
 # 检查 TOML 语法与 schema
 [group('check')]
 lint-toml *args:
-    tombi lint --error-on-warnings {{ args }}
+    mise exec -- tombi lint --error-on-warnings {{ args }}
 
 # 检查 Markdown 规范
 [group('check')]
 lint-md *args=".":
-    rumdl check --deny-config-warnings {{ args }}
+    mise exec -- rumdl check --deny-config-warnings {{ args }}
+
+# 检查 GitHub Actions 语法、安全与完整 Commit SHA 锁定
+[group('check')]
+lint-workflows *args=".github/workflows":
+    mise exec -- pinact run --fix=false --no-api
+    mise exec -- actionlint
+    mise exec -- zizmor --no-progress {{ args }}
 
 # 全仓静态检查与测试
 [group('check')]
@@ -85,8 +103,3 @@ test *args:
 [group('build')]
 build:
     cargo build --release --locked
-
-# 注册本地 prek Git hooks
-[group('dev')]
-install-hooks:
-    prek install

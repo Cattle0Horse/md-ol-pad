@@ -34,20 +34,43 @@ pass_filenames = false
 [[repos.hooks]]
 id = "tombi-lint"
 name = "Lint TOML files and schemas"
-entry = "tombi lint --error-on-warnings"
+entry = "mise exec -- tombi lint --error-on-warnings"
 language = "system"
 files = "\\.toml$"
+exclude = "^mise\\.lock$"
 
 [[repos.hooks]]
 id = "tombi-format-check"
 name = "Check TOML formatting"
-entry = "tombi format --check"
+entry = "mise exec -- tombi format --check"
 language = "system"
 files = "\\.toml$"
+exclude = "^mise\\.lock$"
 
 [[repos.hooks]]
 id = "rumdl-check"
 name = "Check Markdown files with rumdl"
-entry = "rumdl check --deny-config-warnings"
+entry = "mise exec -- rumdl check --deny-config-warnings"
 language = "system"
 files = "\\.md$"
+
+[[repos.hooks]]
+id = "pinact-check"
+name = "Verify GitHub Actions are pinned to full commit SHAs"
+entry = "mise exec -- pinact run --fix=false --no-api"
+language = "system"
+files = "^\\.github/(workflows|actions)/.*\\.ya?ml$"
+
+[[repos.hooks]]
+id = "actionlint"
+name = "Lint GitHub Actions workflow syntax and expressions"
+entry = "mise exec -- actionlint"
+language = "system"
+files = "^\\.github/workflows/.*\\.ya?ml$"
+
+[[repos.hooks]]
+id = "zizmor"
+name = "Audit GitHub Actions workflows for security issues"
+entry = "mise exec -- zizmor --no-progress"
+language = "system"
+files = "^\\.github/workflows/.*\\.ya?ml$"

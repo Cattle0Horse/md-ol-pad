@@ -21,4 +21,4 @@
 
 ## 验证入口
 
-运行 `just --list` 查看任务；改动后执行 `just check`（格式化检查、clippy、TOML/Markdown lint 与全量测试）。
+开发辅助工具链由 `mise.toml` + `mise.lock` 锁定（首次运行 `just install` 安装并注册本地 Git hooks）。运行 `just --list` 查看任务；改动后执行 `just check`（格式化检查、clippy、TOML/Markdown 与 GitHub Actions `pinact`/`actionlint`/`zizmor` 审计及全量测试）。
