@@ -1,4 +1,4 @@
-//! Line indexing, CommonMark 4-column tab-stop column math, and blockquote prefix location.
+//! Line indexing, CommonMark 4-column tab-stop column math, and container prefix location.
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LineInfo {
@@ -6,8 +6,20 @@ pub(super) struct LineInfo {
     pub(super) content_end: usize,
 }
 
-/// Builds a 0-indexed line table matching `markdown-rs`'s `Location` line-splitting rules
-/// (`\r\n`, `\n`, and standalone `\r`).
+/// Byte offset and visual column origin immediately after a line's enclosing blockquote prefixes
+/// (including CommonMark §5.1's optional single space after the innermost `>`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BlockquotePrefix {
+    /// Byte offset where editable indentation after the innermost `>` begins.
+    pub(super) offset: usize,
+    /// Visual column at `offset` (used when expanding leading tabs starting at `offset`).
+    pub(super) edit_col: usize,
+    /// Visual column where content inside the blockquote begins (after the optional space, or
+    /// 1 column into a tab immediately following `>`).
+    pub(super) content_origin_col: usize,
+}
+
+/// Builds a 0-indexed line table splitting on `\r\n`, `\n`, and standalone `\r`.
 pub(super) fn build_line_index(text: &str) -> Vec<LineInfo> {
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
@@ -45,6 +57,14 @@ pub(super) fn build_line_index(text: &str) -> Vec<LineInfo> {
     lines
 }
 
+/// Maps a byte offset in the body to its 0-indexed line number.
+pub(super) fn line_index_at_offset(lines: &[LineInfo], offset: usize) -> usize {
+    lines
+        .partition_point(|line| line.start <= offset)
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1))
+}
+
 pub(super) fn visual_column(prefix: &str) -> usize {
     let mut col = 0;
     for ch in prefix.chars() {
@@ -73,10 +93,10 @@ pub(super) fn leading_ws_columns(line: &[u8], from: usize, start_col: usize) -> 
     (byte_len, col - start_col)
 }
 
-/// Computes the CommonMark §5.2 required content indentation column width after `prefix_col`.
+/// Computes the CommonMark §5.2 required content indentation column width after `origin_col`.
 pub(super) fn required_content_indent_cols(
     line: &[u8],
-    prefix_col: usize,
+    origin_col: usize,
     marker_end_offset: usize,
     marker_end_col: usize,
 ) -> usize {
@@ -84,13 +104,24 @@ pub(super) fn required_content_indent_cols(
     if is_blank_after(line, marker_end_offset) || post_cols >= 5 || post_cols == 0 {
         post_cols = 1;
     }
-    (marker_end_col - prefix_col) + post_cols
+    marker_end_col.saturating_sub(origin_col) + post_cols
 }
 
-pub(super) fn offset_after_blockquotes(line: &[u8], blockquote_depth: usize) -> Option<usize> {
+/// Locates the prefix immediately after `blockquote_depth` blockquote markers (`>`) on a
+/// continuation line, honoring CommonMark §5.1's optional single space (or first column of a tab)
+/// after the innermost `>`.
+pub(super) fn blockquote_prefix_after(
+    line_str: &str,
+    blockquote_depth: usize,
+) -> Option<BlockquotePrefix> {
     if blockquote_depth == 0 {
-        return Some(0);
+        return Some(BlockquotePrefix {
+            offset: 0,
+            edit_col: 0,
+            content_origin_col: 0,
+        });
     }
+    let line = line_str.as_bytes();
     let mut cursor = 0usize;
     let mut seen = 0usize;
     while cursor < line.len() && seen < blockquote_depth {
@@ -103,27 +134,74 @@ pub(super) fn offset_after_blockquotes(line: &[u8], blockquote_depth: usize) -> 
         cursor += 1;
         seen += 1;
     }
-    if seen == blockquote_depth {
-        Some(cursor)
-    } else {
-        None
+    if seen != blockquote_depth {
+        return None;
+    }
+    Some(blockquote_prefix_from_gt_end(line_str, cursor))
+}
+
+/// Finds the prefix immediately after the innermost enclosing blockquote `>` on a list item's
+/// opening line, allowing preceding outer list markers on the same line (e.g. `- > 1.`).
+pub(super) fn first_line_blockquote_prefix(
+    line_str: &str,
+    marker_in_line: usize,
+    blockquote_depth: usize,
+) -> Option<BlockquotePrefix> {
+    if blockquote_depth == 0 {
+        return Some(BlockquotePrefix {
+            offset: 0,
+            edit_col: 0,
+            content_origin_col: 0,
+        });
+    }
+    let gt_end = line_str.as_bytes()[..marker_in_line]
+        .iter()
+        .rposition(|&b| b == b'>')?
+        + 1;
+    Some(blockquote_prefix_from_gt_end(line_str, gt_end))
+}
+
+fn blockquote_prefix_from_gt_end(line_str: &str, gt_end: usize) -> BlockquotePrefix {
+    let bytes = line_str.as_bytes();
+    let col_after_gt = visual_column(&line_str[..gt_end]);
+    match bytes.get(gt_end) {
+        Some(b' ') => BlockquotePrefix {
+            offset: gt_end + 1,
+            edit_col: col_after_gt + 1,
+            content_origin_col: col_after_gt + 1,
+        },
+        Some(b'\t') => BlockquotePrefix {
+            // A tab directly after `>` supplies the optional 1-column space with its first
+            // column and indents with the remainder. Keep `offset` at the tab so tab-aware
+            // indentation edits operate on the full whitespace run.
+            offset: gt_end,
+            edit_col: col_after_gt,
+            content_origin_col: col_after_gt + 1,
+        },
+        _ => BlockquotePrefix {
+            offset: gt_end,
+            edit_col: col_after_gt,
+            content_origin_col: col_after_gt,
+        },
     }
 }
 
-/// Finds the byte offset immediately after the innermost enclosing blockquote `>` on a list
-/// item's opening line, allowing preceding outer list markers on the same line (e.g. `- > 1.`).
-pub(super) fn first_line_prefix_offset(
-    line: &[u8],
+/// Computes the visual column where content begins after a same-line GFM footnote prefix
+/// (`[^label]:`) before `marker_in_line`, returning `None` if no `]:` prefix precedes the marker.
+pub(super) fn same_line_footnote_origin_col(
+    line_str: &str,
+    after_bq_offset: usize,
     marker_in_line: usize,
-    blockquote_depth: usize,
 ) -> Option<usize> {
-    if blockquote_depth == 0 {
-        return Some(0);
-    }
-    line[..marker_in_line]
-        .iter()
-        .rposition(|&b| b == b'>')
-        .map(|idx| idx + 1)
+    let prefix_slice = &line_str[after_bq_offset..marker_in_line];
+    let rel_colon = prefix_slice.find("]:")?;
+    let after_colon = after_bq_offset + rel_colon + 2;
+    let col_after_colon = visual_column(&line_str[..after_colon]);
+    let origin_col = match line_str.as_bytes().get(after_colon) {
+        Some(b' ' | b'\t') => col_after_colon + 1,
+        _ => col_after_colon,
+    };
+    Some(origin_col)
 }
 
 pub(super) fn is_blank_after(line: &[u8], from: usize) -> bool {

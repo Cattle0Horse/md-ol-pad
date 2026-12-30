@@ -2,8 +2,8 @@
 //!
 //! Architecture layers (strictly acyclic, top-down only):
 //! - `cli`: process/CLI entrypoint, argument parsing, diagnostics, exit codes
-//! - `files`: `.gitignore`-aware file discovery (`ignore`), `--exclude` filtering, batch file I/O
-//! - `format` + `mask`: pure in-memory masking, AST parsing, layout planning, and patching
+//! - `files`: `.gitignore`-aware file discovery (`ignore`), `--exclude` filtering, parallel batching, atomic writes
+//! - `format` + `mask`: pure in-memory pre-scan, masking, `pulldown-cmark` (`.md`) / `markdown-rs` (`.mdx`) parsing, planning, O(N) patching, and structure guard
 
 #[doc(hidden)]
 pub mod cli;

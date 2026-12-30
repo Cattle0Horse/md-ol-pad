@@ -242,10 +242,20 @@ fn git_repo_respects_gitignore_excludes_and_explicit_paths() {
     assert_eq!(code, EXIT_UNFORMATTED);
     assert!(!err.contains("docs/sub/guide.md"));
 
-    // Duplicate lexical forms of the same path are deduplicated.
-    let (code, _, err) = run_cli(&["check", "tracked.md", "./tracked.md"], root);
+    // Duplicate lexical forms of the same path are deduplicated, including `..` traversal.
+    let (code, _, err) = run_cli(
+        &["check", "tracked.md", "./tracked.md", "docs/../tracked.md"],
+        root,
+    );
     assert_eq!(code, EXIT_UNFORMATTED);
     assert_eq!(err.matches("tracked.md").count(), 1);
+
+    // `..` segments cannot bypass `--exclude`.
+    let (code, _, _) = run_cli(
+        &["check", "--exclude", "tracked.md", "docs/../tracked.md"],
+        root,
+    );
+    assert_eq!(code, EXIT_OK);
 
     // Explicit file argument bypasses `.gitignore` (matches pre-commit/prek convention).
     let (code, _, err) = run_cli(&["check", "ignored.md"], root);
@@ -255,6 +265,69 @@ fn git_repo_respects_gitignore_excludes_and_explicit_paths() {
     // Explicit `--exclude` still filters even explicit file arguments.
     let (code, _, _) = run_cli(&["check", "--exclude", "ignored.md", "ignored.md"], root);
     assert_eq!(code, EXIT_OK);
+}
+
+#[test]
+fn cli_format_preflights_batch_atomically_and_formats_parallel_batches_deterministically() {
+    let tmp = TempDir::new("batch-preflight");
+    let root = tmp.path();
+
+    let good = root.join("01-good.md");
+    let bad_utf8 = root.join("02-bad.md");
+    let unpadded = "1. a\n10. b\n";
+    fs::write(&good, unpadded).unwrap();
+    fs::write(&bad_utf8, [0xFFu8, 0xFE, 0xFD]).unwrap();
+
+    // A read error in the batch aborts before any earlier file is rewritten.
+    let (code, _, err) = run_cli(&["format"], root);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("02-bad.md"));
+    assert_eq!(fs::read_to_string(&good).unwrap(), unpadded);
+    fs::remove_file(&bad_utf8).unwrap();
+
+    // A read-only target aborts before any writable sibling is modified and leaves no temp files.
+    let readonly = root.join("02-readonly.md");
+    fs::write(&readonly, unpadded).unwrap();
+    let mut perms = fs::metadata(&readonly).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&readonly, perms).unwrap();
+
+    let (code, _, err) = run_cli(&["format"], root);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("02-readonly.md"));
+    assert_eq!(fs::read_to_string(&good).unwrap(), unpadded);
+    assert_eq!(fs::read_to_string(&readonly).unwrap(), unpadded);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+
+    // Restore write bit and test multi-file parallel batch (>= 4 files).
+    let mut writable = fs::metadata(&readonly).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        writable.set_mode(0o644);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+    }
+    fs::set_permissions(&readonly, writable).unwrap();
+
+    for i in 3..=8 {
+        fs::write(root.join(format!("{i:02}-doc.md")), unpadded).unwrap();
+    }
+
+    let (code, out, err) = run_cli(&["format"], root);
+    assert_eq!(code, EXIT_OK);
+    assert!(err.is_empty());
+    assert!(out.contains("formatted 8 file(s)"));
+    assert_eq!(fs::read_dir(root).unwrap().count(), 8);
+    for i in 3..=8 {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{i:02}-doc.md"))).unwrap(),
+            "01. a\n10. b\n"
+        );
+    }
 }
 
 #[test]

@@ -519,3 +519,172 @@ fn adjusts_continuations_for_same_line_list_and_blockquote() {
         .replace("10. outer 10", "2. outer 2");
     assert_eq!(fmt_md(&restored_input).0, expected_restored);
 }
+
+#[test]
+fn handles_upstream_parser_crash_shapes_deep_nesting_and_mdx_budget_without_panicking() {
+    for md in [
+        "<![C&#;\n\n1. a\n10. b\n",
+        "[](a (a \n))\n\n1. a\n10. b\n",
+        "[x](/x \"> \n\")\n\n1. a\n10. b\n",
+        "[][a \n]\n\n[a ]:\0\n\n1. a\n10. b\n",
+        "=\n=\n=\na\n=\n\n1. a\n10. b\n",
+    ] {
+        let (out, changed) = fmt_md(md);
+        assert!(changed, "standard .md input should format safely: {md:?}");
+        assert!(out.contains("01. a\n10. b\n"));
+        assert!(!fmt_md(&out).1);
+    }
+
+    // Deep nesting must not overflow the stack.
+    let deep_bq = format!("{}1. a\n{}10. b\n", "> ".repeat(2_000), "> ".repeat(2_000));
+    let (deep_out, deep_changed) = fmt_md(&deep_bq);
+    assert!(deep_changed);
+    assert!(deep_out.ends_with("> 01. a\n".to_owned().as_str()) || deep_out.contains("> 01. a\n"));
+    assert!(!fmt_md(&deep_out).1);
+
+    // Known malformed MDX inputs that trigger assertions in `markdown-rs` 1.0 must skip safely.
+    for broken_mdx in [
+        "<span>\\</span>\ntext\n---\n\n1. a\n10. b\n",
+        "<b>[x</b>](/y)\n\n1. a\n10. b\n",
+        "<a b='&amp' />.\n\n1. a\n10. b\n",
+    ] {
+        assert_eq!(fmt_mdx(broken_mdx), (broken_mdx.to_string(), false));
+    }
+
+    // Pathological O(n^2) MDX inputs trip the parse budget and skip cleanly without hanging.
+    let brace_flood = format!("a {{\"{}\"}}\n\n1. a\n10. b\n", "}".repeat(3_000));
+    assert_eq!(fmt_mdx(&brace_flood), (brace_flood, false));
+
+    let esm_blank_flood = format!(
+        "export const a = [\n{}]\n\n1. a\n10. b\n",
+        "b,\n\n".repeat(2_000)
+    );
+    assert_eq!(fmt_mdx(&esm_blank_flood), (esm_blank_flood, false));
+}
+
+#[test]
+fn structure_guard_declines_semantics_changing_edits_and_preserves_safe_siblings() {
+    // Shrinking `02. child` -> `2. child` would capture the parent's 6-space paragraph.
+    let capture = "1. one\n\n   01. a\n   02. child\n\n      Parent paragraph.\n";
+    assert_eq!(fmt_md(capture), (capture.to_string(), false));
+
+    // When combined with a safe outer list, bisection keeps the outer edit and skips only the
+    // unsafe inner shrink.
+    let nested_mixed = "1. one\n\n   01. a\n   02. child\n\n      Parent paragraph.\n\n10. ten\n";
+    let expected_mixed =
+        "01. one\n\n    01. a\n    02. child\n\n       Parent paragraph.\n\n10. ten\n";
+    let (out, changed) = fmt_md(nested_mixed);
+    assert!(changed);
+    assert_eq!(out, expected_mixed);
+    assert!(!fmt_md(&out).1);
+
+    // Marker-adjacent space+tab crossing CommonMark's 5-column indented code threshold must not
+    // turn prose into a code block (or vice versa), while sibling safe lists still format.
+    let tab_to_code = "1. \tfirst\n10. second\n\n---\n\n1. safe 1\n10. safe 10\n";
+    let expected_tab = "1. \tfirst\n10. second\n\n---\n\n01. safe 1\n10. safe 10\n";
+    let (tab_out, tab_changed) = fmt_md(tab_to_code);
+    assert!(tab_changed);
+    assert_eq!(tab_out, expected_tab);
+    assert!(!fmt_md(&tab_out).1);
+
+    let code_to_prose = "01. \tfirst\n02. second\n";
+    assert_eq!(fmt_md(code_to_prose), (code_to_prose.to_string(), false));
+
+    // Shrinking `001.` -> `1.` must not pull an under-indented line back into a code fence, while
+    // the separate `002. item 2` list below still normalizes safely to `2. item 2`.
+    let fence_pull = "001. item 1\n     ```text\n    code line\n     ```\n002. item 2\n";
+    let expected_fence_pull = "001. item 1\n     ```text\n    code line\n     ```\n2. item 2\n";
+    let (fp_out, fp_changed) = fmt_md(fence_pull);
+    assert!(fp_changed);
+    assert_eq!(fp_out, expected_fence_pull);
+    assert!(!fmt_md(&fp_out).1);
+}
+
+#[test]
+fn handles_same_line_footnote_lists_and_blockquote_optional_space_reversibly() {
+    let fn_list = "[^1]: 1. a\n       - nested bullet\n    10. b\n";
+    let expected_fn = "[^1]: 01. a\n        - nested bullet\n    10. b\n";
+    let (out, changed) = fmt_md(fn_list);
+    assert!(changed);
+    assert_eq!(out, expected_fn);
+    assert!(!fmt_md(&out).1);
+
+    // Shrinking back restores the original 7-space nested bullet indentation.
+    let shrunk_fn = expected_fn.replace("10. b", "02. b");
+    assert_eq!(
+        fmt_md(&shrunk_fn).0,
+        "[^1]: 1. a\n       - nested bullet\n    2. b\n"
+    );
+
+    // `>1.` has no optional space after `>`, whereas `>   lazy` consumes 1 optional space and
+    // leaves only 2 spaces inside the blockquote (< 3), so lazy continuation stays untouched.
+    let bq_lazy = ">1. item 1\n>   lazy line\n>10. item 10\n";
+    let expected_bq_lazy = ">01. item 1\n>   lazy line\n>10. item 10\n";
+    let (out_bq, changed_bq) = fmt_md(bq_lazy);
+    assert!(changed_bq);
+    assert_eq!(out_bq, expected_bq_lazy);
+    assert!(!fmt_md(&out_bq).1);
+
+    // Standalone CR line endings are preserved.
+    let cr_only = "1. a\r10. b\r";
+    assert_eq!(fmt_md(cr_only), ("01. a\r10. b\r".to_string(), true));
+}
+
+#[test]
+fn handles_masking_and_mdx_lexer_edge_cases() {
+    // 4-space indented code block containing ``` must not poison later ::: directive masking.
+    let indented_fence = "    ```md\n\n:::note\n2. starts at two\n10. ends at ten\n:::\n";
+    assert_eq!(
+        fmt_md(indented_fence).0,
+        indented_fence.replace("2. starts at two", "02. starts at two")
+    );
+
+    // Fence opened on a list-marker line must close normally without inverting fence state, and
+    // `:::note` must separate lists before/inside/after the directive rather than merging them.
+    let marker_fence = "1. ```md\n   hello\n   ```\n\n:::note\n2. starts at two\n10. ends at ten\n:::\n\n3. outside\n";
+    assert_eq!(
+        fmt_md(marker_fence).0,
+        marker_fence.replace("2. starts at two", "02. starts at two")
+    );
+
+    // Closing fence with trailing tab still closes the fence in CommonMark / pulldown-cmark.
+    let tab_close = "```\n1. in code\n10. in code\n```\t\n\n1. real 1\n10. real 10\n";
+    assert_eq!(
+        fmt_md(tab_close).0,
+        tab_close.replace("1. real 1", "01. real 1")
+    );
+
+    // HTML comment closing on a `:::` line must not mask out `-->`.
+    let comment_dir = "<!--\n::: -->\n1. real 1\n10. real 10\n";
+    assert_eq!(
+        fmt_md(comment_dir).0,
+        comment_dir.replace("1. real 1", "01. real 1")
+    );
+
+    // Indented $$ math block inside an ordered list keeps math untouched and shifts with outer item,
+    // while a top-level $$ math block separates lists before and after it.
+    let list_math = "1. item 1\n   $$\n   1. math\n   10. math\n   $$\n10. item 10\n";
+    let expected_math = "01. item 1\n    $$\n    1. math\n    10. math\n    $$\n10. item 10\n";
+    let (math_out, math_changed) = fmt_md(list_math);
+    assert!(math_changed);
+    assert_eq!(math_out, expected_math);
+    assert!(!fmt_md(&math_out).1);
+
+    let sep_math = "1. before\n\n$$\nx = 1\n$$\n\n10. after\n";
+    assert_eq!(fmt_md(sep_math), (sep_math.to_string(), false));
+
+    // MDX regex literals, nested template expressions, CRLF string continuations, and `:::` inside
+    // template literals must all parse cleanly and format the real list below.
+    for mdx in [
+        "export const re = /\"/;\n\n1. a\n10. b\n",
+        "<div>{/}/.test('}')}</div>\n\n1. a\n10. b\n",
+        "export const msg = `hello ${\"`\"} world`;\n\n1. a\n10. b\n",
+        "export const s = \"hello \\\r\nworld\";\r\n\r\n1. a\r\n10. b\r\n",
+        "export const x = `\n:::`;\n\n1. a\n10. b\n",
+    ] {
+        let (out, changed) = fmt_mdx(mdx);
+        assert!(changed, "valid MDX should format cleanly: {mdx:?}");
+        assert_eq!(out, mdx.replace("1. a", "01. a"));
+        assert!(!fmt_mdx(&out).1);
+    }
+}

@@ -1,5 +1,6 @@
-//! Workspace file discovery, `--exclude` filtering, and batch formatting I/O boundary.
+//! Workspace file discovery, `--exclude` filtering, atomic writes, and batch formatting I/O.
 
+mod atomic_write;
 mod batch;
 mod discovery;
 

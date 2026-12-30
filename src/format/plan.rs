@@ -1,14 +1,34 @@
-//! AST traversal and ordered-list edit planning (marker replacements + continuation indent deltas).
-
-use markdown::mdast::Node;
+//! Parser-agnostic ordered-list edit planning (marker replacements + continuation indent deltas).
 
 use super::{
     layout::{
-        LineInfo, first_line_prefix_offset, is_blank_after, leading_ws_columns,
-        offset_after_blockquotes, required_content_indent_cols, visual_column,
+        LineInfo, blockquote_prefix_after, first_line_blockquote_prefix, is_blank_after,
+        leading_ws_columns, line_index_at_offset, required_content_indent_cols,
+        same_line_footnote_origin_col, visual_column,
     },
     patch::{EditPlan, TextEdit},
 };
+
+/// One ordered list extracted by either the `pulldown-cmark` (`.md`) or `markdown-rs` (`.mdx`)
+/// backend.
+#[derive(Debug, Clone)]
+pub(super) struct OrderedListGroup {
+    pub(super) blockquote_depth: usize,
+    pub(super) interrupts_paragraph: bool,
+    pub(super) items: Vec<OrderedItemSpan>,
+}
+
+/// Source byte span of a single ordered list item.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OrderedItemSpan {
+    /// Byte offset where the list item begins (may include leading indentation before the marker).
+    pub(super) start_offset: usize,
+    /// Exclusive byte offset where the list item ends.
+    pub(super) end_offset: usize,
+    /// Whether this item opens on the same line as an enclosing GFM footnote definition
+    /// (`[^id]: 1. item`), where continuation lines strip 4 columns instead of `[^id]: `'s width.
+    pub(super) same_line_footnote: bool,
+}
 
 #[derive(Debug)]
 struct ParsedItem {
@@ -17,118 +37,96 @@ struct ParsedItem {
     end_line: usize,
     raw_digits_len: usize,
     numeric_value: u64,
+    same_line_footnote: bool,
 }
 
-pub(super) fn plan_ordered_list_edits(tree: &Node, body: &str, lines: &[LineInfo]) -> EditPlan {
+/// Plans marker and continuation-indent edits for all ordered list groups, or only those whose
+/// indices appear in `selected` (when isolating unsafe lists in the structure guard).
+pub(super) fn plan_ordered_list_edits(
+    groups: &[OrderedListGroup],
+    selected: Option<&[usize]>,
+    body: &str,
+    lines: &[LineInfo],
+) -> EditPlan {
     let mut plan = EditPlan::default();
-    visit_node(tree, 0, false, body, lines, &mut plan);
+    match selected {
+        Some(indices) => {
+            for &idx in indices {
+                if let Some(group) = groups.get(idx) {
+                    plan_group_edits(group, body, lines, &mut plan);
+                }
+            }
+        }
+        None => {
+            for group in groups {
+                plan_group_edits(group, body, lines, &mut plan);
+            }
+        }
+    }
     plan
 }
 
-fn visit_node(
-    node: &Node,
-    blockquote_depth: usize,
-    interrupts_paragraph: bool,
+/// Returns indices of ordered list groups that would actually emit at least one edit.
+pub(super) fn active_group_indices(
+    groups: &[OrderedListGroup],
     body: &str,
     lines: &[LineInfo],
-    plan: &mut EditPlan,
-) {
-    if let Node::Blockquote(bq) = node {
-        visit_children(&bq.children, blockquote_depth + 1, body, lines, plan);
+) -> Vec<usize> {
+    let mut active = Vec::new();
+    for (idx, group) in groups.iter().enumerate() {
+        let mut probe = EditPlan::default();
+        plan_group_edits(group, body, lines, &mut probe);
+        if !probe.is_empty() {
+            active.push(idx);
+        }
+    }
+    active
+}
+
+fn plan_group_edits(group: &OrderedListGroup, body: &str, lines: &[LineInfo], plan: &mut EditPlan) {
+    if group.items.is_empty() {
+        return;
+    }
+    let Some((parsed_items, max_number)) = parse_list_items(&group.items, body, lines) else {
+        return;
+    };
+
+    let target_width = digit_width(max_number);
+    // In `micromark` / `markdown-rs` (micromark/micromark#254), only a literal `1.` — not `01.` —
+    // interrupts an immediately preceding paragraph without a blank line. Keep paragraph-interrupting
+    // lists unpadded so formatted documents stay portable across CommonMark and micromark/MDX tools.
+    if group.interrupts_paragraph && target_width > 1 {
         return;
     }
 
-    if let Node::List(list) = node
-        && list.ordered
-        && !list.children.is_empty()
-    {
-        plan_list_edits(
-            &list.children,
-            blockquote_depth,
-            interrupts_paragraph,
+    for entry in &parsed_items {
+        plan_item_edits(
+            entry,
+            target_width,
+            group.blockquote_depth,
             body,
             lines,
             plan,
         );
     }
-
-    if let Some(children) = node.children() {
-        visit_children(children, blockquote_depth, body, lines, plan);
-    }
-}
-
-fn visit_children(
-    children: &[Node],
-    blockquote_depth: usize,
-    body: &str,
-    lines: &[LineInfo],
-    plan: &mut EditPlan,
-) {
-    for (idx, child) in children.iter().enumerate() {
-        let prev = idx.checked_sub(1).and_then(|i| children.get(i));
-        let interrupts = list_interrupts_paragraph(prev, child);
-        visit_node(child, blockquote_depth, interrupts, body, lines, plan);
-    }
-}
-
-fn list_interrupts_paragraph(prev_sibling: Option<&Node>, node: &Node) -> bool {
-    let (Some(Node::Paragraph(para)), Node::List(list)) = (prev_sibling, node) else {
-        return false;
-    };
-    let (Some(para_pos), Some(list_pos)) = (para.position.as_ref(), list.position.as_ref()) else {
-        return false;
-    };
-    list_pos.start.line <= para_pos.end.line + 1
-}
-
-fn plan_list_edits(
-    children: &[Node],
-    blockquote_depth: usize,
-    interrupts_paragraph: bool,
-    body: &str,
-    lines: &[LineInfo],
-    plan: &mut EditPlan,
-) {
-    let Some((parsed_items, max_number)) = parse_list_items(children, body, lines) else {
-        return;
-    };
-
-    let target_width = digit_width(max_number);
-    // In `markdown-rs` 1.0 / `micromark` (micromark/micromark#254), only a literal `1.` — not
-    // `01.` — interrupts an immediately preceding paragraph without a blank line. Padding such a
-    // list would collapse it into paragraph text and break idempotency/reversibility.
-    if interrupts_paragraph && target_width > 1 {
-        return;
-    }
-
-    for entry in &parsed_items {
-        plan_item_edits(entry, target_width, blockquote_depth, body, lines, plan);
-    }
 }
 
 fn parse_list_items(
-    children: &[Node],
+    items: &[OrderedItemSpan],
     body: &str,
     lines: &[LineInfo],
 ) -> Option<(Vec<ParsedItem>, u64)> {
-    let mut parsed_items = Vec::with_capacity(children.len());
+    let mut parsed_items = Vec::with_capacity(items.len());
     let mut max_number = 0u64;
     let body_bytes = body.as_bytes();
 
-    for child in children {
-        let Node::ListItem(item) = child else {
-            return None;
-        };
-        let pos = item.position.as_ref()?;
-        if pos.start.line == 0 || pos.end.line == 0 || pos.start.offset >= body.len() {
+    for item in items {
+        if item.start_offset >= body.len() || item.end_offset == 0 {
             return None;
         }
-        // `markdown-rs` may start `ListItem.position` at the leading indentation before the
-        // list marker (e.g. `  1. item`). Advance across horizontal whitespace on the same line
-        // to locate the actual numeric marker offset.
-        let start_line = pos.start.line - 1;
+        let start_line = line_index_at_offset(lines, item.start_offset);
         let line_content_end = lines.get(start_line).map_or(body.len(), |l| l.content_end);
-        let mut marker_offset = pos.start.offset;
+        let mut marker_offset = item.start_offset;
         while marker_offset < line_content_end
             && (body_bytes[marker_offset] == b' ' || body_bytes[marker_offset] == b'\t')
         {
@@ -136,12 +134,20 @@ fn parse_list_items(
         }
         let (raw_digits_len, numeric_value) = parse_ordered_marker(&body[marker_offset..])?;
         max_number = max_number.max(numeric_value);
+
+        let last_byte = item
+            .end_offset
+            .min(body.len())
+            .saturating_sub(1)
+            .max(marker_offset);
+        let end_line = line_index_at_offset(lines, last_byte);
         parsed_items.push(ParsedItem {
             start_offset: marker_offset,
             start_line,
-            end_line: (pos.end.line - 1).min(lines.len().saturating_sub(1)),
+            end_line,
             raw_digits_len,
             numeric_value,
+            same_line_footnote: item.same_line_footnote,
         });
     }
 
@@ -172,33 +178,43 @@ fn plan_item_edits(
     // list nesting and column alignment stay intact when the marker width grows or shrinks.
     let body_bytes = body.as_bytes();
     let first_line_info = lines[entry.start_line];
-    let first_line = &body_bytes[first_line_info.start..first_line_info.content_end];
+    let first_line_str = &body[first_line_info.start..first_line_info.content_end];
+    let first_line = first_line_str.as_bytes();
     let marker_in_line = entry.start_offset - first_line_info.start;
-    let Some(first_prefix_offset) =
-        first_line_prefix_offset(first_line, marker_in_line, blockquote_depth)
+    let Some(first_bq) =
+        first_line_blockquote_prefix(first_line_str, marker_in_line, blockquote_depth)
     else {
         return;
     };
 
     let marker_end_in_line = marker_in_line + entry.raw_digits_len + 1;
-    let first_prefix_col =
-        visual_column(&body[first_line_info.start..first_line_info.start + first_prefix_offset]);
-    let old_marker_end_col =
-        visual_column(&body[first_line_info.start..first_line_info.start + marker_end_in_line]);
+    let old_marker_end_col = visual_column(&first_line_str[..marker_end_in_line]);
     let new_marker_end_col = (old_marker_end_col as isize + delta) as usize;
 
-    let old_required_cols = required_content_indent_cols(
-        first_line,
-        first_prefix_col,
-        marker_end_in_line,
-        old_marker_end_col,
-    );
-    let new_required_cols = required_content_indent_cols(
-        first_line,
-        first_prefix_col,
-        marker_end_in_line,
-        new_marker_end_col,
-    );
+    let (origin_col, continuation_base_cols) = if entry.same_line_footnote {
+        match same_line_footnote_origin_col(first_line_str, first_bq.offset, marker_in_line) {
+            // GFM footnote continuation lines strip 4 columns instead of `[^id]: `'s width.
+            Some(fn_origin) => (fn_origin, 4usize),
+            None => (first_bq.content_origin_col, 0usize),
+        }
+    } else {
+        (first_bq.content_origin_col, 0usize)
+    };
+
+    let old_required_cols = continuation_base_cols
+        + required_content_indent_cols(
+            first_line,
+            origin_col,
+            marker_end_in_line,
+            old_marker_end_col,
+        );
+    let new_required_cols = continuation_base_cols
+        + required_content_indent_cols(
+            first_line,
+            origin_col,
+            marker_end_in_line,
+            new_marker_end_col,
+        );
     let indent_delta = new_required_cols as isize - old_required_cols as isize;
     if indent_delta == 0 {
         return;
@@ -210,19 +226,20 @@ fn plan_item_edits(
         .take(entry.end_line + 1)
         .skip(entry.start_line + 1)
     {
+        let line_str = &body[line_info.start..line_info.content_end];
         let line = &body_bytes[line_info.start..line_info.content_end];
-        let Some(prefix_offset) = offset_after_blockquotes(line, blockquote_depth) else {
+        let Some(bq) = blockquote_prefix_after(line_str, blockquote_depth) else {
             continue;
         };
-        if is_blank_after(line, prefix_offset) {
+        if is_blank_after(line, bq.offset) {
             continue;
         }
-        let prefix_col = visual_column(&body[line_info.start..line_info.start + prefix_offset]);
-        let (_, ws_cols) = leading_ws_columns(line, prefix_offset, prefix_col);
+        let (_, raw_ws_cols) = leading_ws_columns(line, bq.offset, bq.edit_col);
+        let ws_cols = (bq.edit_col + raw_ws_cols).saturating_sub(bq.content_origin_col);
         if ws_cols >= old_required_cols {
             *plan
                 .indent_deltas
-                .entry((line_index, prefix_offset))
+                .entry((line_index, bq.offset))
                 .or_insert(0) += indent_delta;
         }
     }

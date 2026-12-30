@@ -1,6 +1,7 @@
 //! Target Markdown/MDX path discovery powered by `ignore` (`.gitignore` + glob overrides).
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -45,9 +46,42 @@ pub(super) fn is_mdx_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mdx"))
 }
 
+/// Strips `cwd` from `path`, tolerating ASCII drive-letter casing differences on Windows.
+fn strip_cwd_prefix<'a>(cwd: &Path, path: &'a Path) -> Cow<'a, Path> {
+    if let Ok(rel) = path.strip_prefix(cwd) {
+        return Cow::Borrowed(rel);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut cwd_comps = cwd.components();
+        let mut path_comps = path.components();
+        loop {
+            match (cwd_comps.next(), path_comps.clone().next()) {
+                (Some(Component::Prefix(a)), Some(Component::Prefix(b)))
+                    if a.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()) =>
+                {
+                    path_comps.next();
+                }
+                (Some(a), Some(b)) if a == b => {
+                    path_comps.next();
+                }
+                (None, _) => {
+                    return Cow::Owned(path_comps.as_path().to_path_buf());
+                }
+                _ => break,
+            }
+        }
+    }
+
+    Cow::Borrowed(path)
+}
+
 /// Normalizes a path into slash-separated relative form for diagnostics.
 pub(crate) fn normalize_display_path(cwd: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(cwd).unwrap_or(path);
+    let rel = strip_cwd_prefix(cwd, path);
     let mut parts = Vec::new();
     let mut has_prefix = false;
     for comp in rel.components() {
@@ -75,11 +109,12 @@ pub(super) fn collect_targets(
     raw_paths: &[PathBuf],
     excludes: &[String],
 ) -> io::Result<Vec<PathBuf>> {
-    let overrides = build_exclude_overrides(cwd, excludes)?;
+    let clean_cwd = clean_lexical_path(cwd.to_path_buf());
+    let overrides = build_exclude_overrides(&clean_cwd, excludes)?;
     let mut collected = BTreeSet::new();
 
     if raw_paths.is_empty() {
-        collect_directory(cwd, cwd, &overrides, &mut collected)?;
+        collect_directory(&clean_cwd, &clean_cwd, &overrides, &mut collected)?;
         return Ok(collected.into_iter().collect());
     }
 
@@ -87,7 +122,7 @@ pub(super) fn collect_targets(
         let full = clean_lexical_path(if raw.is_absolute() {
             raw.clone()
         } else {
-            cwd.join(raw)
+            clean_cwd.join(raw)
         });
         let meta = fs::metadata(&full).map_err(|err| {
             io::Error::new(
@@ -96,10 +131,10 @@ pub(super) fn collect_targets(
             )
         })?;
         if meta.is_dir() {
-            collect_directory(cwd, &full, &overrides, &mut collected)?;
+            collect_directory(&clean_cwd, &full, &overrides, &mut collected)?;
         } else if meta.is_file()
             && is_markdown_path(&full)
-            && !is_excluded(cwd, &full, false, &overrides)
+            && !is_excluded(&clean_cwd, &full, false, &overrides)
         {
             collected.insert(full);
         }
@@ -135,6 +170,17 @@ fn build_exclude_overrides(cwd: &Path, excludes: &[String]) -> io::Result<Overri
                     format!("invalid --exclude pattern `{pattern}`: {err}"),
                 )
             })?;
+        } else if let Some(dir_prefix) = anchored.strip_suffix("/**")
+            && !dir_prefix.is_empty()
+        {
+            // Prune the excluded directory itself during tree walk instead of descending into it.
+            let dir_only_rule = format!("!/{dir_prefix}/");
+            builder.add(&dir_only_rule).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid --exclude pattern `{pattern}`: {err}"),
+                )
+            })?;
         }
     }
     builder.build().map_err(|err| {
@@ -146,8 +192,8 @@ fn build_exclude_overrides(cwd: &Path, excludes: &[String]) -> io::Result<Overri
 }
 
 fn is_excluded(cwd: &Path, path: &Path, is_dir: bool, overrides: &Override) -> bool {
-    let rel = path.strip_prefix(cwd).unwrap_or(path);
-    overrides.matched(rel, is_dir).is_ignore()
+    let rel = strip_cwd_prefix(cwd, path);
+    overrides.matched(rel.as_ref(), is_dir).is_ignore()
 }
 
 fn is_in_git_repo(dir: &Path) -> bool {
@@ -210,12 +256,44 @@ fn collect_directory(
     Ok(())
 }
 
+/// Lexically normalizes a path by stripping `.` and folding `..` segments against preceding
+/// normal components (preventing `--exclude` bypasses and duplicate entries like `docs/../README.md`).
 fn clean_lexical_path(path: PathBuf) -> PathBuf {
-    let mut cleaned = PathBuf::new();
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    let mut has_root = false;
+
     for comp in path.components() {
-        if comp != Component::CurDir {
-            cleaned.push(comp.as_os_str());
+        match comp {
+            Component::CurDir => {}
+            Component::Prefix(_) => {
+                stack.push(comp);
+            }
+            Component::RootDir => {
+                has_root = true;
+                stack.push(comp);
+            }
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // At filesystem root: `..` stays at root.
+                }
+                _ => {
+                    if !has_root {
+                        stack.push(comp);
+                    }
+                }
+            },
+            Component::Normal(_) => {
+                stack.push(comp);
+            }
         }
+    }
+
+    let mut cleaned = PathBuf::new();
+    for comp in stack {
+        cleaned.push(comp.as_os_str());
     }
     if cleaned.as_os_str().is_empty() {
         PathBuf::from(".")
@@ -233,6 +311,14 @@ mod tests {
         assert_eq!(
             normalize_display_path(Path::new(r"C:\repo"), Path::new(r"C:\other\guide.md")),
             "C:/other/guide.md"
+        );
+    }
+
+    #[test]
+    fn strip_cwd_prefix_tolerates_windows_drive_letter_case() {
+        assert_eq!(
+            normalize_display_path(Path::new(r"C:\repo"), Path::new(r"c:\repo\docs\a.md")),
+            "docs/a.md"
         );
     }
 }

@@ -16,6 +16,7 @@ path = "src/main.rs"
 ignore = "0.4"
 lexopt = "0.3"
 markdown = "1.0"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [profile.release]
 strip = true
