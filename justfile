@@ -113,3 +113,8 @@ test *args:
 [group('dev')]
 build:
     cargo build --release --locked
+
+# 触发远程 Release 工作流自动计算日期 tag 并发布（支持透传 gh 参数，如 -f dry_run=true）
+[group('maintain')]
+release *args:
+    gh workflow run release.yml {{ args }}
